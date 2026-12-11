@@ -2,11 +2,11 @@
 
 ## 1.实验介绍
 
-HyperParallel 是面向昇腾超节点的分布式并行加速库，旨在彻底简化分布式训练编程。与lamaFactory 的深度联动，进一步扩展了 FSDP 后端能力，能够在不侵入用户代码的前提下，通过自定义通信融合与显存复用等核心技术，保持易用性的同时提升效率。本次在单机 4 卡上完成 Qwen3-0.6B 的 FSDP2 全参微调，只需修改一行 LlamaFactory 训练配置，即可启用 HyperParallel 后端。
+HyperParallel 是面向昇腾超节点的分布式并行加速库，旨在彻底简化分布式训练编程。与lamaFactory 的深度联动，进一步扩展了 FSDP 后端能力，能够在不侵入用户代码的前提下，通过自定义通信融合与显存复用等核心技术，保持易用性的同时提升效率。本次在单机 2 卡上完成 Qwen3-0.6B 的 FSDP2 全参微调，只需修改一行 LlamaFactory 训练配置，即可启用 HyperParallel 后端。
 
 ## 2.实验内容
 
-本实验环境最低要求为**单机4卡**
+本实验环境最低要求为**单机2卡**
 
 ### 2.1 环境安装
 
@@ -33,7 +33,7 @@ pip install torch-npu==2.7.1.post10
 
 #### 2.2.1 Accelerate FSDP2 配置
 
-编辑 `examples/accelerate/fsdp2_config.yaml`  配置文件使用 <span style="color:#ff0000">**4卡**</span> 进行微调训练
+编辑 `examples/accelerate/fsdp2_config.yaml`  配置文件使用 <span style="color:#ff0000">**2卡**</span> 进行微调训练
 
 ```yaml
 compute_environment: LOCAL_MACHINE
@@ -51,7 +51,7 @@ machine_rank: 0
 main_training_function: main
 mixed_precision: bf16  # or fp16
 num_machines: 1  # the number of nodes
-num_processes: 4  # the number of GPUs in all nodes
+num_processes: 2  # the number of GPUs in all nodes
 rdzv_backend: static
 same_network: true
 tpu_env: []
