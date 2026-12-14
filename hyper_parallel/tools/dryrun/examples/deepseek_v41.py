@@ -198,6 +198,7 @@ def build_text_model(
         text_parameter_divisor: int = 1,
         num_routed_experts: int = 384,
         loss_chunks: int = 8,
+        optimized_modules: dict[str, Any] | None = None,
         **kwargs: Any,
 ) -> Any:
     """Build a released-size (or explicitly cropped) text model with chunk loss.
@@ -209,6 +210,7 @@ def build_text_model(
         text_parameter_divisor: 1 retains released text widths.
         num_routed_experts: 384 retains all released routed experts.
         loss_chunks: Number of CP-local loss chunks.
+        optimized_modules: Model-wide options for replacement families.
         **kwargs: Normal HyperAutoModel build settings supplied by Trainer.
 
     Returns:
@@ -220,6 +222,7 @@ def build_text_model(
         text_parameter_divisor=text_parameter_divisor,
         num_routed_experts=num_routed_experts,
         exercise_post_training_indexer=False,
+        optimized_modules=optimized_modules,
     )
     config.v41_model_mode = "full"
     model = HyperAutoModelForCausalLM.from_config(config, **kwargs)

@@ -1,10 +1,21 @@
 # Recipe fields used by test_deepseek_v41_recipes.py.
 # Keep these snapshots equal to the corresponding source YAML fields.
 examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
+  model:
+    engram_storage_backend: host
+    optimized_modules:
+      mhc_shifted: true
+      pipelined_mhc_megakernel: true
+      gate_implementation: mega
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    ep_config:
+      grouped_experts_megakernel: true
+      grouped_experts_mega_dispatch_mode: push
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -14,7 +25,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Engram
-        engram_storage_backend: host
   - match: model.layers.*.self_attn
     replace:
       kind: module
@@ -26,8 +36,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
-        megakernel: true
-        dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
     - model.layers.*.ffn_hc
@@ -35,19 +43,27 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.PipelinedMhc
-        shifted: true
-        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
+  model:
+    engram_storage_backend: host
+    optimized_modules:
+      mhc_shifted: true
+      pipelined_mhc_megakernel: true
+      gate_implementation: mega
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 1
     cp_size: 4
     ep_size: 8
+    ep_config:
+      grouped_experts_megakernel: true
+      grouped_experts_mega_dispatch_mode: push
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -65,7 +81,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Engram
-        engram_storage_backend: host
   - match: model.layers.*.self_attn
     replace:
       kind: module
@@ -85,8 +100,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
-        megakernel: true
-        dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
     - model.layers.*.ffn_hc
@@ -94,19 +107,27 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_online.yaml:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.PipelinedMhc
-        shifted: true
-        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
 examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml:
+  model:
+    engram_storage_backend: host
+    optimized_modules:
+      mhc_shifted: true
+      pipelined_mhc_megakernel: true
+      gate_implementation: mega
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 1
     cp_size: 128
     ep_size: 128
+    ep_config:
+      grouped_experts_megakernel: true
+      grouped_experts_mega_dispatch_mode: push
     pp_size: 1
     sequence_parallel: true
     loss_parallel: false
@@ -124,7 +145,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Engram
-        engram_storage_backend: host
   - match: model.layers.*.self_attn
     replace:
       kind: module
@@ -144,8 +164,6 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
-        megakernel: true
-        dispatch_mode: push
   - match:
     - model.layers.*.attn_hc
     - model.layers.*.ffn_hc
@@ -153,15 +171,16 @@ examples/training_demo/deepseek_v41/train_deepseek_v41_vlm_1M online_128die.yaml
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.PipelinedMhc
-        shifted: true
-        megakernel: true
   - match: model.layers.*.mlp.gate
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.Gate
-        megakernel: true
 hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
+  model:
+    optimized_modules:
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 1
     cp_size: 1
@@ -193,6 +212,10 @@ hyper_parallel/models/deepseek_v41/tools/nd_train_deepseek_v41_timing.yaml:
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
 .agent/skills/sapp-parallel-strategy/templates/deepseek_v41.yaml:
+  model:
+    optimized_modules:
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 1
     cp_size: 1
@@ -250,6 +273,10 @@ hyper_parallel/compile/examples/dsv41_graph/train_deepseek_v41_graph_fsdp_tp_ep.
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
 hyper_parallel/compile/examples/dsv41_graph/train_demo_graph_muon.yaml:
+  model:
+    optimized_modules:
+      shared_expert_preserve_source_layout: true
+      shared_expert_swiglu_activation_dtype: float32
   accelerator:
     tp_size: 2
     cp_size: 1

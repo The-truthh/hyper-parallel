@@ -21,6 +21,8 @@ from types import MappingProxyType
 
 from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 
+from hyper_parallel.models.deepseek_v41.configuration import configure_shared_expert
+
 # Codegen build overlays attach mappingproxy configs to model modules;
 # test fixtures deepcopy whole models to clone pipeline stages.
 copyreg.pickle(MappingProxyType, lambda value: (MappingProxyType, (dict(value),)))
@@ -66,4 +68,5 @@ def make_config(directory: str) -> DeepseekV4Config:
     setattr(config, "_attn_implementation", "eager")
     # Keep CPU reference models on the same expert backend when sharing their config.
     setattr(config, "_experts_implementation", "eager")
+    configure_shared_expert(config)
     return config

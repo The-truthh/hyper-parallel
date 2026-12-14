@@ -32,6 +32,7 @@ from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models._transformers import HyperAutoModelForCausalLM
 from hyper_parallel.models.build_options import CompileConfig
 from hyper_parallel.components.checkpoint.quantized_hf_storage import validate_quantization_config
+from hyper_parallel.models.deepseek_v41.configuration import configure_shared_expert
 
 
 def _scaled_dimension(value: int, divisor: int, field_name: str) -> int:
@@ -155,9 +156,11 @@ def _build_text_config(
         dimensions: dict[str, int],
         resolved_hidden_layers: int,
         resolved_routed_experts: int,
+        *,
+        optimized_modules: dict[str, Any] | None = None,
 ) -> DeepseekV4Config:
     """Assemble the Transformers config for the parameter-cropped text stack."""
-    return DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
+    config = DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
         vocab_size=text["vocab_size"],
         hidden_size=dimensions["hidden_size"],
         moe_intermediate_size=dimensions["moe_intermediate_size"],
@@ -201,6 +204,10 @@ def _build_text_config(
         attention_bias=text["attention_bias"],
         attention_dropout=text["attention_dropout"],
     )
+    if optimized_modules is not None:
+        config.optimized_modules = optimized_modules
+    configure_shared_expert(config)
+    return config
 
 
 def _apply_v41_extension_fields(
@@ -399,6 +406,7 @@ def build_deepseek_v41_validation_config(
         engram_max_pending_entries: int = 1000000,
         engram_max_sparse_rows_per_step: int = 1000000,
         engram_sparse_adam_config: dict[str, Any] | None = None,
+        optimized_modules: dict[str, Any] | None = None,
 ) -> DeepseekV4Config:
     """Translate the released config into a configurable validation crop.
 
@@ -424,6 +432,7 @@ def build_deepseek_v41_validation_config(
         dspark_target_layer_ids: Backbone layers feeding the drafter; defaults to the released last-three layout.
         dspark_loss_coeff: Drafter objective weight.
         dspark_confidence_coeff: Confidence-head BCE weight.
+        optimized_modules: Explicit settings for the high-performance modules.
 
     Returns:
         A Transformers DeepSeek-V4 config carrying V4.1 extension fields.
@@ -439,7 +448,10 @@ def build_deepseek_v41_validation_config(
     resolved_hidden_layers = _resolve_crop_depth(num_hidden_layers, released_hidden_layers, "num_hidden_layers")
     resolved_routed_experts = _resolve_routed_experts(text, num_routed_experts)
     dimensions = _scale_text_dimensions(text, text_parameter_divisor, assets)
-    config = _build_text_config(source, text, dimensions, resolved_hidden_layers, resolved_routed_experts)
+    config = _build_text_config(
+        source, text, dimensions, resolved_hidden_layers, resolved_routed_experts,
+        optimized_modules=optimized_modules,
+    )
     _apply_v41_extension_fields(
         config, source, text, assets, assets_path, resolved_hidden_layers,
         exercise_post_training_indexer and enable_candidate_pool, indexer_loss_coeff,
@@ -512,6 +524,7 @@ def build_cropped_deepseek_v41(
         load_base_model: bool = False,
         enable_candidate_pool: bool = True,
         verify_hf_weights: str | None = None,
+        optimized_modules: dict[str, Any] | None = None,
 ) -> PreTrainedModel:
     """Build and parallelize a configurable V4.1 validation crop.
     Args:
@@ -541,6 +554,7 @@ def build_cropped_deepseek_v41(
         load_base_model: Load local HF weights from config_path.
         verify_hf_weights: Optional report directory for checking loaded weights
             against the HF checkpoint before the first forward or optimizer update.
+        optimized_modules: Model-wide options consumed by replacement families.
     """
     config = build_deepseek_v41_validation_config(
         config_path, engram_assets_path,
@@ -555,7 +569,7 @@ def build_cropped_deepseek_v41(
         dspark_loss_coeff=dspark_loss_coeff, dspark_confidence_coeff=dspark_confidence_coeff,
         engram_storage_backend=engram_storage_backend, engram_max_pending_entries=engram_max_pending_entries,
         engram_max_sparse_rows_per_step=engram_max_sparse_rows_per_step,
-        engram_sparse_adam_config=engram_sparse_adam_config,
+        engram_sparse_adam_config=engram_sparse_adam_config, optimized_modules=optimized_modules,
     )
     if not enable_candidate_pool:
         config.v41_candidate_source_layer_id = -1

@@ -41,6 +41,7 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_pa
 from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
 from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import DeepseekV41HyperMegaMhc
 from hyper_parallel.models.deepseek_v41.adapter.validation.native_module_parity import HyperParallelMoE
+from hyper_parallel.models.deepseek_v41.configuration import configure_shared_expert
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41Compressor,
     DeepseekV41Model,
@@ -49,14 +50,14 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
 from tests.common.rms_norm_reference import rms_norm_reference
 
 
-def _config() -> DeepseekV4Config:
+def _config(*, swiglu_limit: float = 1.5) -> DeepseekV4Config:
     """Build a tiny real backbone without Engram assets or compressed attention."""
     config = DeepseekV4Config(  # pylint: disable=unexpected-keyword-arg
         vocab_size=32, hidden_size=16, moe_intermediate_size=24, num_hidden_layers=1,
         num_attention_heads=4, num_key_value_heads=1, head_dim=8, q_lora_rank=8,
         n_routed_experts=4, n_shared_experts=1, num_experts_per_tok=2,
         layer_types=["sliding_attention"], mlp_layer_types=["moe"],
-        swiglu_limit=1.5, sliding_window=4, o_groups=2, o_lora_rank=4,
+        swiglu_limit=swiglu_limit, sliding_window=4, o_groups=2, o_lora_rank=4,
         index_n_heads=2, index_head_dim=4, index_topk=2, partial_rotary_factor=0.5,
     )
     config.v41_compress_ratios = [0]
@@ -70,6 +71,7 @@ def _config() -> DeepseekV4Config:
     config.v41_vision_rope_theta = 10000.0
     config.v41_vision_num_hidden_layers = 1
     config.v41_vision_downsample_ratio = 1
+    configure_shared_expert(config)
     return config
 
 
@@ -330,9 +332,8 @@ class TestV41SharedExpert(unittest.TestCase):
         """The real backbone installs the math before any EP recipe runs."""
         for vision_enabled in (False, True):
             with self.subTest(vision_enabled=vision_enabled):
-                config = _config()
+                config = _config(swiglu_limit=-1.0)
                 config.v41_vision_enabled = vision_enabled
-                config.swiglu_limit = -1.0
                 with patch(
                         "hyper_parallel.models.deepseek_v41.modeling_deepseek_v41.Path.open",
                         mock_open(read_data='{"layer_ids": []}')):

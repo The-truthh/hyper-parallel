@@ -44,9 +44,9 @@ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
 
 from hyper_parallel.components.losses.aux_loss import aux_loss_auto_scale
 from hyper_parallel.components.modules.common.rms_norm import RMSNormModule
-from hyper_parallel.components.modules.moe.shared_expert import SharedExpertModule
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.components.modules.moe.router import routing_scores, select_topk_scores
+from hyper_parallel.components.modules.moe.shared_expert import SharedExpert
 from hyper_parallel.components.functional.sinkhorn import sinkhorn_knopps
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
 from hyper_parallel.components.modules.mhc import PipelinedMhcModule, pipelined_mhc_post
@@ -134,14 +134,13 @@ class DeepseekV41Engram(nn.Module):
     def __init__(self, config: Any, layer_id: int, assets: dict[str, Any]) -> None:
         """Create the scaled table and the V4.1 gated residual projection."""
         super().__init__()
+        self.config = config
         self.layer_id = layer_id
         backend = getattr(config, "engram_storage_backend", "device")
         if backend not in ("device", "host"):
             raise ValueError("engram_storage_backend must be 'device' or 'host'")
         if getattr(config, "engram_host_lookup_impl", None) is not None:
             raise ValueError("Engram Host lookup implementation selection is unsupported")
-        self.engram_max_pending_entries = int(getattr(config, "engram_max_pending_entries", 1000000))
-        self.engram_max_sparse_rows_per_step = int(getattr(config, "engram_max_sparse_rows_per_step", 1000000))
         self.hidden_size = config.hidden_size
         self.hc_mult = config.hc_mult
         self.eps = config.rms_norm_eps
@@ -752,10 +751,7 @@ class DeepseekV41Model(DeepseekV4PreTrainedModel):
             layer.self_attn = DeepseekV41Attention(config, layer_idx)
             layer.forward = MethodType(_v41_decoder_layer_forward, layer)
             layer.mlp.gate = DeepseekV41TopKRouter(config)
-            layer.mlp.shared_experts = SharedExpertModule(
-                module=layer.mlp.shared_experts, preserve_source_layout=True,
-                activation_dtype="float32", swiglu_limit=layer.mlp.shared_experts.limit,
-            )
+            layer.mlp.shared_experts = SharedExpert(module=layer.mlp.shared_experts)
             layer.mlp.forward = MethodType(_v41_sparse_moe_forward, layer.mlp)
         for layer_id in getattr(config, "v41_engram_layer_ids", assets["layer_ids"]):
             self.layers[layer_id].engram = DeepseekV41Engram(config, layer_id, assets)

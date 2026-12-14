@@ -21,7 +21,7 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
+from hyper_parallel.components.modules.engram import Engram, NgramHashMapping
 
 
 class _EngramSource(nn.Module):
@@ -72,7 +72,7 @@ def test_engram_ep_lookup_cp_hash_gloo():
         world_size = dist.get_world_size()
         assert world_size == 4
         torch.manual_seed(17)
-        reference = EngramModule(module=_EngramSource())
+        reference = Engram(module=_EngramSource())
         parallel = deepcopy(reference)
         full_weight = reference.embed.weight.detach().clone()
         rows_per_rank = parallel.padded_num_embeddings // world_size

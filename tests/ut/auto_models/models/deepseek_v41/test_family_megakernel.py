@@ -73,7 +73,7 @@ class TestV41MegaFamily(unittest.TestCase):
                     "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
                     "plan_overrides": [{"match": "experts", "replace": {
                         "kind": "module", "implementation": {
-                            "_target_": _TARGET, "megakernel": megakernel, "dispatch_mode": "push",
+                            "_target_": _TARGET, "megakernel": megakernel,
                         },
                     }}],
                 })
@@ -108,11 +108,14 @@ class TestV41MegaFamily(unittest.TestCase):
         """
         config = self._config()
         source = DeepseekV4Experts(config).double()
+        torch.nn.init.normal_(source.gate_up_proj, std=0.02)
+        torch.nn.init.normal_(source.down_proj, std=0.02)
         context = {"num_layers": 4, "module_configs": (config,), "ep_size": 1}
         ordinary = replace_deepseek_v41_grouped_experts(module=source, module_fqn="experts", context=context)
         with self.assertWarnsRegex(UserWarning, "EP=1 falls back"):
             fallback = GroupedExperts(
-                module=source, module_fqn="experts", context=context, megakernel=True, dispatch_mode="pull",
+                module=source, module_fqn="experts", megakernel=True,
+                context={**context, "ep_config": {"grouped_experts_mega_dispatch_mode": "pull"}},
             )
         self.assertIs(type(fallback), GroupedExpertsModule)
         self.assertIs(fallback.gate_up_proj, ordinary.gate_up_proj)

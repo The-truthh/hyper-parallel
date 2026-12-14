@@ -32,6 +32,7 @@ from hyper_parallel.components.functional.grouped_matmul import grouped_matmul
 from hyper_parallel.components.functional.swiglu import swiglu as npu_swiglu
 from hyper_parallel.components.functional.moe_token_permute import moe_token_permute
 from hyper_parallel.components.functional.moe_token_unpermute import moe_token_unpermute
+from hyper_parallel.components.modules.config import resolve_optimized_modules
 from hyper_parallel.components.modules.mlp import swiglu_activation
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
@@ -191,6 +192,44 @@ def _packed_dimensions(module, module_fqn, parameters, configs):
     return experts, hidden, width
 
 
+def _source_expert_config(
+    module: nn.Module, module_fqn: str, context: Mapping[str, Any], *,
+    activation: Callable[[Tensor, Tensor], Tensor] | None = None,
+    activation_dtype: str = GroupedExpertsConfig.activation_dtype, swiglu_limit: float | None = None,
+) -> GroupedExpertsConfig:
+    """Read canonical expert dimensions and activation policy from the source boundary."""
+    source_config = getattr(module, "config", None)
+    if isinstance(source_config, GroupedExpertsConfig):
+        return source_config
+    configs = tuple(context.get("module_configs", ())) or (source_config,)
+    parameters = _packed_parameters(module, module_fqn, configs, activation)
+    experts, hidden, intermediate = _packed_dimensions(module, module_fqn, parameters, configs)
+    if swiglu_limit is None and activation is None:
+        swiglu_limit = _match_expert_config_value((module, *configs), "swiglu_limit")
+    return GroupedExpertsConfig(
+        experts, hidden, intermediate, routing_weight_mode="output", activation=activation,
+        activation_dtype=activation_dtype, num_layers=context.get("num_layers"),
+        init_method_std=_match_expert_config_value(configs, "init_method_std", 0.02),
+        top_k=_match_expert_config_value((module, *configs), "top_k"), swiglu_limit=swiglu_limit,
+    )
+
+
+def _model_expert_config(config: Any, *, num_layers: int | None = None,
+                         activation_dtype: str | None = None) -> GroupedExpertsConfig:
+    """Normalize the native model config for fresh expert projections."""
+    if activation_dtype is None:
+        activation_dtype = resolve_optimized_modules(config)["swiglu_activation_dtype"]
+    if activation_dtype is None:
+        activation_dtype = GroupedExpertsConfig.activation_dtype
+    return GroupedExpertsConfig(
+        *(_match_expert_config_value((config,), name) for name in ("num_experts", "hidden_size", "intermediate_size")),
+        routing_weight_mode="output", num_layers=getattr(config, "num_hidden_layers", num_layers),
+        init_method_std=_match_expert_config_value((config,), "init_method_std", 0.02),
+        top_k=_match_expert_config_value((config,), "top_k"),
+        swiglu_limit=_match_expert_config_value((config,), "swiglu_limit"), activation_dtype=activation_dtype,
+    )
+
+
 class GroupedExpertsModule(nn.Module):
     """Internal family member using the existing NPU grouped-GEMM autograd kernel.
 
@@ -201,7 +240,7 @@ class GroupedExpertsModule(nn.Module):
     shared_expert_overlap_supported = True
 
     def __init__(
-        self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
+        self, config: Any = None, *, module: nn.Module | None = None,
         module_fqn: str = "", context: Mapping[str, Any] | None = None,
         activation: Callable[[Tensor, Tensor], Tensor] | None = None,
         activation_dtype: str = "input", swiglu_limit: float | None = None,
@@ -209,7 +248,7 @@ class GroupedExpertsModule(nn.Module):
         """Create global parameters or adopt an unsharded expert source.
 
         Args:
-            config: Global algorithm facts; device/dtype follow the caller's Torch context.
+            config: Native model config or canonical expert dimensions and initialization settings.
             module: Existing family member or compatible packed expert source.
             module_fqn: Source module path used in diagnostics.
             context: Job facts and source/ancestor configuration; the replacement builder
@@ -227,30 +266,13 @@ class GroupedExpertsModule(nn.Module):
         if (config is None) == (module is None):
             raise ValueError("provide exactly one of config or module")
         if module is not None:
-            source_config = getattr(module, "config", None)
-            if not isinstance(source_config, GroupedExpertsConfig):
-                configs = tuple((context or {}).get("module_configs", ())) or (source_config,)
-                parameters = _packed_parameters(module, module_fqn, configs, activation)
-                experts, hidden, intermediate = _packed_dimensions(module, module_fqn, parameters, configs)
-                if swiglu_limit is None and activation is None:
-                    swiglu_limit = _match_expert_config_value((module, *configs), "swiglu_limit")
-                source_config = GroupedExpertsConfig(
-                    experts, hidden, intermediate, routing_weight_mode="output", activation=activation,
-                    activation_dtype=activation_dtype,
-                    num_layers=(context or {}).get("num_layers"),
-                    init_method_std=_match_expert_config_value(configs, "init_method_std", 0.02),
-                    top_k=_match_expert_config_value((module, *configs), "top_k"),
-                    swiglu_limit=swiglu_limit,
-                )
-            self.config = source_config
-            self.gate_up_proj = module.gate_up_proj
-            self.down_proj = module.down_proj
-            self.training = module.training
-            for name, child in module.named_children():
-                self.add_module(name, child)
+            # Quantized subclasses still use the legacy source construction call.
+            self.config = _source_expert_config(module, module_fqn, context or {}, activation=activation,
+                                                activation_dtype=activation_dtype, swiglu_limit=swiglu_limit)
+            self._adopt_source(module)
         else:
             if not isinstance(config, GroupedExpertsConfig):
-                raise ValueError("config must be GroupedExpertsConfig")
+                config = _model_expert_config(config)
             self.config = config
             self.gate_up_proj = nn.Parameter(torch.empty(config.num_experts, 2 * config.intermediate_size,
                                                          config.hidden_size))
@@ -259,6 +281,14 @@ class GroupedExpertsModule(nn.Module):
             self.reset_parameters()
         self.statistics_callback = None
         self.monitor_expert_count = self.config.num_experts
+
+    def _adopt_source(self, module: nn.Module) -> None:
+        """Install the original packed parameters and activation children."""
+        self.gate_up_proj = module.gate_up_proj
+        self.down_proj = module.down_proj
+        self.training = module.training
+        for name, child in module.named_children():
+            self.add_module(name, child)
 
     @property
     def limit(self) -> float:

@@ -44,7 +44,7 @@ class TestEngramSPAlignment(unittest.TestCase):
             calls.append(kwargs)
             return torch.zeros(hidden.shape[:2], dtype=torch.long)
 
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         module.embed.forward = Mock(side_effect=lambda ids: torch.ones((*ids.shape, 1, 1)))
         module.parallel_forward = Mock(side_effect=AssertionError("EP1 must use aligned local lookup"))
         module._aligned_hash_ids = _aligned_ids
@@ -92,7 +92,7 @@ class TestEngramSPAlignment(unittest.TestCase):
                     table.weight = torch.nn.Parameter(torch.full((4, 1), 3.0))
                     hidden = full_hidden.chunk(tp_size, dim=1)[tp_rank].clone().requires_grad_(True)
                     aligned_ids = Mock(return_value=torch.zeros(hidden.shape[:2], dtype=torch.long))
-                    module = Engram(config=small_config(), engram_storage_backend="host")
+                    module = Engram(small_config(storage_backend="host"), 0)
                     module.embed = table
                     module.parallel_forward = Mock()
                     module._aligned_hash_ids = aligned_ids

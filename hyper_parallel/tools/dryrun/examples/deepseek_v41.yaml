@@ -8,6 +8,9 @@ model:
   num_routed_experts: 384
   loss_chunks: 8
   validate_placement: false
+  optimized_modules:
+    shared_expert_preserve_source_layout: true
+    shared_expert_swiglu_activation_dtype: float32
 model_init_dtype: float32
 training: {epochs: 1, max_steps: 2, global_batch_size: 16, micro_batch_size: 1,
            backend: hccl, init_device: meta, loss_aggregation: token_weighted,

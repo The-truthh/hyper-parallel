@@ -18,6 +18,7 @@ import json
 import os
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 import torch.distributed as dist
@@ -33,6 +34,11 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.mega_mhc import (
 )
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41PipelinedHyperConnection
 from tests.torch.utils import init_dist
+
+
+_FUSED_MHC_CONFIG = SimpleNamespace(
+    optimized_modules={"mhc_shifted": True, "pipelined_mhc_megakernel": True},
+)
 
 
 class _Coefficients(nn.Module):
@@ -83,7 +89,7 @@ def _run_case(tokens: int, hidden: int, implementation: str) -> dict:
     torch.manual_seed(42 + tokens + hidden)
     reference = DeepseekV41PipelinedHyperConnection(_Coefficients(hidden))
     source = deepcopy(reference)
-    candidate = (PipelinedMhc(module=source, shifted=True, megakernel=True)
+    candidate = (PipelinedMhc(module=source, context={"module_configs": (_FUSED_MHC_CONFIG,)})
                  if implementation == "family" else DeepseekV41HyperMegaMhc(module=source))
     candidate = candidate.to("npu")
     values = _inputs(tokens, hidden)
@@ -126,8 +132,9 @@ def test_fused_mhc_cp_parity() -> None:
     world_size = dist.get_world_size()
     torch.manual_seed(942)
     reference = DeepseekV41PipelinedHyperConnection(_Coefficients(640))
-    member = PipelinedMhc(module=deepcopy(reference), context={"cp_size": world_size},
-                         shifted=True, megakernel=True).to("npu")
+    member = PipelinedMhc(
+        module=deepcopy(reference), context={"cp_size": world_size, "module_configs": (_FUSED_MHC_CONFIG,)},
+    ).to("npu")
     mesh = init_device_mesh("npu", (world_size,), mesh_dim_names=("cp",))
     values = _inputs(128 * world_size, 640)
     baseline = [value.clone().requires_grad_() for value in values]

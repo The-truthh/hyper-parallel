@@ -44,6 +44,7 @@ from hyper_parallel.models.deepseek_v41.adapter.distributed.moe_engram_expert_pa
 )
 from hyper_parallel.models.deepseek_v41.adapter.distributed.megamoe import DeepseekV41MegaMoeExperts
 from hyper_parallel.models.deepseek_v41.adapter.validation.cropped_model import build_deepseek_v41_validation_config
+from hyper_parallel.models.deepseek_v41.configuration import configure_shared_expert
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import (
     DeepseekV41ForCausalLM,
     DeepseekV41TopKRouter,
@@ -87,6 +88,7 @@ def tiny_config(coefficient: float = 0.1) -> DeepseekV4Config:
     config.v41_compress_ratios = [0]
     config.v41_kv_source_layer_ids = []
     config.v41_index_source_layer_ids = []
+    configure_shared_expert(config)
     return config
 
 

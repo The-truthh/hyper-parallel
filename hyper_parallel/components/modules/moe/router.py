@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from functools import lru_cache
 from math import isfinite, prod, sqrt
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -38,6 +39,10 @@ from hyper_parallel.distributed.module_binding import ParallelBinding, ParallelM
 from hyper_parallel.distributed.recipe_spec import ModuleShardingSpec
 from hyper_parallel.models.materialization import register_rebuildable_buffer
 from hyper_parallel.models.replacement import module_replacement
+
+
+_EXPERT_COUNT_FIELDS = ("num_experts", "num_local_experts", "n_routed_experts")
+_TOP_K_FIELDS = ("top_k", "num_experts_per_tok")
 
 
 def _setting(sources: tuple, names: tuple[str, ...], default: Any) -> Any:
@@ -182,29 +187,26 @@ class GateModule(nn.Module):
 
     fp32_parameter_names = ("bias", "bias_vl")
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 context: Mapping[str, Any] | None = None) -> None:
-        """Construct a gate or retain a public member and its optional training state."""
+    def __init__(self, config: Any) -> None:
+        """Construct the projection and correction state from routing settings."""
         super().__init__()
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        if module is not None:
-            self._validate_source(module)
-        source = config if config is not None else module
-        self.source_has_correction_bias = module is not None and getattr(module, "bias", None) is not None
-        self._set_routing_settings(source)
-        if module is None:
-            self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
-            # Derived gates create their correction state after the common projection.
-            GateModule.reset_parameters(self)
-        else:
-            weight = getattr(module, "weight", None)
-            if (not isinstance(weight, nn.Parameter) or not weight.is_floating_point()
-                    or tuple(weight.shape) != (self.num_experts, self.hidden_size)):
-                raise ValueError("source weight must be a floating Parameter [num_experts, hidden_size]")
-            self.weight = weight
-            self.train(module.training)
-        self._init_router_training(source, context, self.weight, module)
+        self.source_has_correction_bias = False
+        self._set_routing_settings(config)
+        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
+        GateModule.reset_parameters(self)
+        if not getattr(config, "_defer_router_state", False):
+            self._init_router_training(config, None, self.weight)
+
+    def _adopt_source(self, module: nn.Module, context: Mapping[str, Any]) -> None:
+        """Install loaded projection and statistics on the source weight device."""
+        weight = getattr(module, "weight", None)
+        if (not isinstance(weight, nn.Parameter) or not weight.is_floating_point()
+                or tuple(weight.shape) != (self.num_experts, self.hidden_size)):
+            raise ValueError("source weight must be a floating Parameter [num_experts, hidden_size]")
+        self.weight = weight
+        self.train(module.training)
+        self.source_has_correction_bias = getattr(module, "bias", None) is not None
+        self._init_router_training(module, context, weight, module)
         if self.source_has_correction_bias:
             self._initialize_correction_state(module, getattr(module, "bias_vl", None) is not None)
 
@@ -229,8 +231,9 @@ class GateModule(nn.Module):
 
     def _set_routing_settings(self, source: Any) -> None:
         """Validate dimensions, scoring, TopK normalization and initialization policy."""
-        for name in ("hidden_size", "num_experts", "top_k"):
-            value = getattr(source, name)
+        for name, aliases in (("hidden_size", ("hidden_size",)), ("num_experts", _EXPERT_COUNT_FIELDS),
+                              ("top_k", _TOP_K_FIELDS)):
+            value = _setting((source,), aliases, None)
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
             setattr(self, name, value)
@@ -248,7 +251,7 @@ class GateModule(nn.Module):
         self.sorted_indices = getattr(source, "sorted_indices", False)
         if not all((isinstance(self.normalize_topk, bool), isinstance(self.sorted_indices, bool))):
             raise TypeError("normalize_topk and sorted_indices must be bool")
-        self.initializer_range = source.initializer_range
+        self.initializer_range = getattr(source, "initializer_range", 0.02)
         if (isinstance(self.initializer_range, bool) or not isinstance(self.initializer_range, (int, float))
                 or not isfinite(self.initializer_range) or self.initializer_range < 0):
             raise ValueError("initializer_range must be finite and nonnegative")
@@ -537,24 +540,21 @@ class MegaGateModule(GateModule):
     supplies the native function and plan, without owning this module's state.
     """
 
-    def __init__(self, *, config: Any = None, module: nn.Module | None = None,
-                 module_fqn: str = "", context: Mapping[str, Any] | None = None) -> None:
-        """Adopt compatible projection, correction biases and optional modality counters."""
-        del module_fqn
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
-        if module is not None:
-            self._validate_source(module)
-        source = config if config is not None else module
-        if (getattr(source, "normalize_topk", source.top_k > 1) != (source.top_k > 1)
-                or getattr(source, "sorted_indices", False)):
+    def __init__(self, config: Any) -> None:
+        """Construct the fused router with its optional image correction bias."""
+        super().__init__(config)
+        if self.normalize_topk != (self.top_k > 1) or self.sorted_indices:
             raise ValueError("MegaGate requires normalize_topk=(top_k > 1) and unsorted indices")
-        vision_enabled = (getattr(source, "vision_enabled", False)
-                          if config is not None else getattr(source, "bias_vl", None) is not None)
+        vision_enabled = _setting((config,), ("vision_enabled", "v41_vision_enabled"), False)
         if not isinstance(vision_enabled, bool):
             raise TypeError("vision_enabled must be bool")
-        super().__init__(config=config, module=module, context=context)
-        self._initialize_correction_state(module, vision_enabled)
+        if not getattr(config, "_defer_router_state", False):
+            self._initialize_correction_state(None, vision_enabled)
+
+    def _adopt_source(self, module: nn.Module, context: Mapping[str, Any]) -> None:
+        """Restore the fused member's correction state after retaining its projection."""
+        super()._adopt_source(module, context)
+        self._initialize_correction_state(module, getattr(module, "bias_vl", None) is not None)
 
     def _torch_forward(self, hidden_states: torch.Tensor,
                        image_mask: torch.Tensor | None, **metadata: Any) -> tuple[torch.Tensor, ...]:
@@ -619,23 +619,66 @@ class MegaGateModule(GateModule):
         """
         if configuration:
             raise ValueError("family source construction preserves source settings; overrides are unsupported")
-        return cls(module=module)
+        return _build_gate(cls, config=None, module=module, context={}, implementation="mega", megakernel=False)
+
+
+def _map_gate_options(
+    *, config: Any, module: nn.Module | None, context: Any, arguments: Any, optimized_modules: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Translate the resolved Gate implementation into a family selector."""
+    del config, module, context, arguments
+    return {"implementation": optimized_modules["gate_implementation"], "megakernel": False}
+
+
+def _build_gate(
+    member: type[GateModule], *, config: Any, module: nn.Module | None, context: Mapping[str, Any],
+    implementation: str, megakernel: bool,
+) -> GateModule:
+    """Use the model-owned constructor and attach router training state to the actual projection."""
+    del implementation, megakernel
+    if module is None and not context.get("module_configs"):
+        return member(config)
+    if module is not None:
+        member._validate_source(module)  # pylint: disable=protected-access
+    source = config if module is None else module
+    top_k = _setting((source,), _TOP_K_FIELDS, None)
+    config = SimpleNamespace(
+        hidden_size=source.hidden_size, num_experts=_setting((source,), _EXPERT_COUNT_FIELDS, None),
+        top_k=top_k, scoring_func=source.scoring_func, routed_scaling_factor=source.routed_scaling_factor,
+        initializer_range=getattr(source, "initializer_range", 0.02),
+        normalize_topk=getattr(source, "normalize_topk", top_k is not None and top_k > 1),
+        sorted_indices=getattr(source, "sorted_indices", False),
+        vision_enabled=(_setting((source,), ("vision_enabled", "v41_vision_enabled"), False) if module is None
+                        else getattr(source, "bias_vl", None) is not None),
+        _defer_router_state=True,
+    )
+    if module is None:
+        result = member(config)
+        result._init_router_training(source, context, result.weight)  # pylint: disable=protected-access
+        if isinstance(result, MegaGateModule):
+            result._initialize_correction_state(None, config.vision_enabled)  # pylint: disable=protected-access
+        return result
+    with torch.device("meta"):
+        result = member(config)
+    result._adopt_source(module, context)  # pylint: disable=protected-access
+    return result
 
 
 @module_replacement
 def Gate(  # pylint: disable=invalid-name
-    *, config: Any = None, module: nn.Module | None = None, module_fqn: str = "",
-         context: Any = None, mesh: Any = None, implementation: str = "local", megakernel: bool = False) -> nn.Module:
+    config: Any = None, *, module: nn.Module | None = None, module_fqn: str = "",
+    context: Any = None, mesh: Any = None,
+) -> nn.Module:
     """Build a local gate or the compatible MegaGate execution variant."""
     return build_family(Gate, config=config, module=module, module_fqn=module_fqn,
-                        context=context, mesh=mesh, implementation=implementation, megakernel=megakernel)
+                        context=context, mesh=mesh)
 
 
 register_module_family(ModuleFamily(
     name="gate", baseline=Gate,
     variants={"local": "hyper_parallel.components.modules.moe.router.GateModule",
               "mega": "hyper_parallel.components.modules.moe.router.MegaGateModule"},
-    default_variant="local", sharding=router_sharding,
+    default_variant="local", sharding=router_sharding, member_builder=_build_gate, option_mapper=_map_gate_options,
     selector_specs={"implementation": SelectorSpec(str, "local"), "megakernel": SelectorSpec(bool, False)},
     variant_rules=(VariantRule({"implementation": "mega", "megakernel": False, "parallel": False}, "mega"),
                    VariantRule({"implementation": "local", "megakernel": True, "parallel": False}, "mega"),
@@ -646,44 +689,25 @@ register_module_family(ModuleFamily(
 class ScoreCorrectedTopKRouterModule(nn.Module):
     """Own selection biases, source matrix identities and the FP32 unbiased routing weights."""
 
-    def __init__(
-        self,
-        *,
-        config: Any = None,
-        module: nn.Module | None = None,
-        module_fqn: str = "",
-        context: Any = None,
-        source_contract: str = "ids_weights",
-    ) -> None:
-        """Construct explicit routing settings or adopt a separate matrix/bias source."""
+    def __init__(self, config: Any) -> None:
+        """Construct the router matrix and correction parameter from model settings."""
         super().__init__()
-        del module_fqn, context
-        if (config is None) == (module is None):
-            raise ValueError("provide exactly one of config or module")
+        source_contract = getattr(config, "source_contract", "ids_weights")
         if source_contract not in ("ids_weights", "logits_weights_ids"):
             raise ValueError("Unsupported corrected-router source contract")
-        source = config if module is None else module
         self.source_contract = source_contract
-        self.hidden_size = config.hidden_size if module is None else module.weight.shape[1]
-        self.num_experts = config.num_experts if module is None else module.weight.shape[0]
-        self.top_k = source.top_k
-        self.scoring_func = getattr(source, "moe_router_activation_func", getattr(source, "scoring_func", None))
-        self.num_groups = getattr(source, "num_expert_group", getattr(source, "num_groups", 1))
-        self.groups_selected = getattr(source, "topk_group", getattr(source, "groups_selected", 1))
-        self.normalize_topk = getattr(source, "moe_renormalize", getattr(source, "normalize_topk", True))
-        self.routed_scaling_factor = source.routed_scaling_factor
+        self.hidden_size = config.hidden_size
+        self.num_experts = _setting((config,), _EXPERT_COUNT_FIELDS, None)
+        self.top_k = _setting((config,), _TOP_K_FIELDS, None)
+        self.scoring_func = getattr(config, "moe_router_activation_func", getattr(config, "scoring_func", None))
+        self.num_groups = _setting((config,), ("num_expert_group", "num_groups", "n_group"), 1)
+        self.groups_selected = getattr(config, "topk_group", getattr(config, "groups_selected", 1))
+        self.normalize_topk = getattr(config, "moe_renormalize", getattr(config, "normalize_topk", True))
+        self.routed_scaling_factor = config.routed_scaling_factor
         self._validate_settings()
-        if module is None:
-            self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
-            self.e_score_correction_bias = nn.Parameter(torch.zeros(self.num_experts), requires_grad=False)
-            self.reset_parameters()
-        else:
-            if set(dict(module.named_parameters(recurse=False))) != {"weight", "e_score_correction_bias"}:
-                raise ValueError("Corrected router source must own its matrix and correction Parameter separately")
-            if list(module.named_children()) or module.e_score_correction_bias.shape != (self.num_experts,):
-                raise ValueError("Unsupported corrected router source structure")
-            self.weight, self.e_score_correction_bias = module.weight, module.e_score_correction_bias
-            self.training = module.training
+        self.weight = nn.Parameter(torch.empty(self.num_experts, self.hidden_size))
+        self.e_score_correction_bias = nn.Parameter(torch.zeros(self.num_experts), requires_grad=False)
+        self.reset_parameters()
 
     def _validate_settings(self) -> None:
         """Validate grouped top-k coverage, scoring and normalization before weight allocation."""
@@ -764,15 +788,53 @@ def corrected_router_sharding(*, module: nn.Module, module_fqn: str, member: Any
     )
 
 
+def _map_corrected_router_options(
+    *, config: Any, module: nn.Module | None, context: Any, arguments: Any, optimized_modules: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Map the resolved return contract to the router option."""
+    del config, module, context, arguments
+    return {"source_contract": optimized_modules["score_corrected_router_source_contract"]}
+
+
+def _build_corrected_router(
+    member: type[ScoreCorrectedTopKRouterModule], *, config: Any, module: nn.Module | None,
+    context: Any, source_contract: str,
+) -> ScoreCorrectedTopKRouterModule:
+    """Build the router and retain the source projection and correction bias."""
+    del context
+    source = config if module is None else module
+    if module is not None:
+        if set(dict(module.named_parameters(recurse=False))) != {"weight", "e_score_correction_bias"}:
+            raise ValueError("Corrected router source must own its matrix and correction Parameter separately")
+        if list(module.named_children()) or module.e_score_correction_bias.shape != (module.weight.shape[0],):
+            raise ValueError("Unsupported corrected router source structure")
+    config = SimpleNamespace(
+        hidden_size=config.hidden_size if module is None else module.weight.shape[1],
+        num_experts=_setting((source,), _EXPERT_COUNT_FIELDS, None) if module is None else module.weight.shape[0],
+        top_k=_setting((source,), _TOP_K_FIELDS, None),
+        routed_scaling_factor=source.routed_scaling_factor, source_contract=source_contract,
+        scoring_func=getattr(source, "moe_router_activation_func", getattr(source, "scoring_func", None)),
+        num_groups=_setting((source,), ("num_expert_group", "num_groups", "n_group"), 1),
+        groups_selected=getattr(source, "topk_group", getattr(source, "groups_selected", 1)),
+        normalize_topk=getattr(source, "moe_renormalize", getattr(source, "normalize_topk", True)),
+    )
+    if module is None:
+        return member(config)
+    with torch.device("meta"):
+        result = member(config)
+    result.weight, result.e_score_correction_bias = module.weight, module.e_score_correction_bias
+    result.training = module.training
+    return result
+
+
 @module_replacement
 def ScoreCorrectedTopKRouter(  # pylint: disable=invalid-name
-    *,
     config: Any = None,
+    *,
     module: nn.Module | None = None,
     module_fqn: str = "",
     context: Any = None,
     mesh: Any = None,
-    source_contract: str = "ids_weights",
 ) -> nn.Module:
     """Build complete group-aware corrected routing through the shared family lifecycle."""
     return build_family(
@@ -782,7 +844,6 @@ def ScoreCorrectedTopKRouter(  # pylint: disable=invalid-name
         module_fqn=module_fqn,
         context=context,
         mesh=mesh,
-        source_contract=source_contract,
     )
 
 
@@ -792,7 +853,8 @@ register_module_family(
         baseline=ScoreCorrectedTopKRouter,
         variants={"local": "hyper_parallel.components.modules.moe.router.ScoreCorrectedTopKRouterModule"},
         default_variant="local",
-        sharding=corrected_router_sharding,
+        sharding=corrected_router_sharding, member_builder=_build_corrected_router,
+        option_mapper=_map_corrected_router_options,
     )
 )
 

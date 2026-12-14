@@ -26,9 +26,8 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from safetensors.torch import save_file
 
-from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping, Engram
+from hyper_parallel.components.modules.engram import Engram, NgramHashMapping
 from hyper_parallel.components.checkpoint.weight_conversion import WeightRenaming
-from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import DeepseekV41HostState
 from hyper_parallel.components.modules.engram.host_engram_table import HostEngramTable
 from hyper_parallel.models._transformers.model_builder import (
@@ -151,6 +150,7 @@ class TestHostEngramTable(unittest.TestCase):
         source.hash_mapping = NgramHashMapping(assets, 0)
         source.logical_num_embeddings = 12
         source.padded_num_embeddings = 16
+        source.engram_storage_backend = "host"
         source.engram_max_pending_entries = 1000
         source.engram_max_sparse_rows_per_step = 1000
         source.embed = torch.nn.Embedding(16, 3)
@@ -159,7 +159,7 @@ class TestHostEngramTable(unittest.TestCase):
         source.k_weight = torch.nn.Parameter(torch.randn(1, 4))
         rows = source.embed.weight.detach().clone()
         source.embed.weight = torch.nn.Parameter(torch.empty((16, 3), device="meta"))
-        host = HostEngramModule(module=source)
+        host = Engram(module=source)
         host.embed.bind_planned_shard(ep_rank=0, ep_size=1, compute_dtype=torch.bfloat16)
         torch.utils.swap_tensors(host.embed.weight, torch.nn.Parameter(rows))
         host._hp_external_state = DeepseekV41HostState(  # pylint: disable=protected-access
@@ -306,10 +306,11 @@ class TestHostEngramTable(unittest.TestCase):
         source.q_weight = torch.nn.Parameter(torch.randn(1, 4))
         source.k_weight = torch.nn.Parameter(torch.randn(1, 4))
         host_source = deepcopy(source)
+        host_source.engram_storage_backend = "host"
         weight = host_source.embed.weight.detach().clone()
         host_source.embed.weight = torch.nn.Parameter(torch.empty((16, 3), device="meta"))
-        device = EngramModule(module=source)
-        host = Engram(module=host_source, engram_storage_backend="host")
+        device = Engram(module=source)
+        host = Engram(module=host_source)
         host.embed.bind_planned_shard(ep_rank=0, ep_size=1)
         torch.utils.swap_tensors(host.embed.weight, torch.nn.Parameter(weight))
 

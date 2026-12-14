@@ -33,7 +33,7 @@ class TestEngramFamilyBinding(unittest.TestCase):
 
     def test_omitted_replicate_axes_keep_the_same_effective_layout(self) -> None:
         """Sparse YAML axis maps are equivalent to complete module-owned placements."""
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         context = FamilyShardingContext(("tp", "cp", "ep"), {"tp": 2, "cp": 2, "ep": 2}, {})
         spec = engram_sharding(module=module, module_fqn="", member=None, context=context)
         spec.params = {"q_weight": {"tp": Replicate()}, "k_weight": {"tp": Replicate()},
@@ -45,7 +45,7 @@ class TestEngramFamilyBinding(unittest.TestCase):
 
     def test_layout_requires_every_parameter_and_balanced_table_rows(self) -> None:
         """Compatibility does not admit missing parameters or unsupported EP partitions."""
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         context = FamilyShardingContext(("ep",), {"tp": 1, "cp": 1, "ep": 2}, {})
         spec = engram_sharding(module=module, module_fqn="", member=None, context=context)
         del spec.params["q_weight"]
@@ -58,7 +58,7 @@ class TestEngramFamilyBinding(unittest.TestCase):
 
     def test_ep_binding_borrows_existing_groups(self) -> None:
         """The family supplies job-owned EP resources to its sparse lookup stage."""
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         group = object()
         axis = SimpleNamespace(get_local_rank=lambda: 1, get_group=lambda: group)
         mesh = SimpleNamespace(ep_size=2, cp_size=1, tp_size=1, tp_rank=0,
@@ -74,7 +74,7 @@ class TestEngramFamilyBinding(unittest.TestCase):
 
     def test_local_binding_preserves_outputs_and_gradients(self) -> None:
         """DP-only execution uses local embedding math without world collectives."""
-        module = Engram(config=small_config())
+        module = Engram(small_config(), 0)
         hidden = torch.randn(1, 3, 2, 4, requires_grad=True)
         ids = torch.tensor([[1, 2, 3]])
         expected = module(hidden, ids)

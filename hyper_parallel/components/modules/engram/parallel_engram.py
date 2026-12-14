@@ -292,6 +292,7 @@ class ParallelEngram:
 
     # The concrete Engram module owns these parameters and local fusion math.
     embed: nn.Embedding
+    hash_mapping: nn.Module | None
     padded_num_embeddings: int
     _fuse: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
@@ -355,6 +356,10 @@ class ParallelEngram:
         tp_rank: int = 0, tp_size: int = 1,
     ) -> torch.Tensor:
         """Delegate existing sequence alignment while preserving the source method."""
+        if self.hash_mapping is None:
+            if input_ids.ndim != 3 or input_ids.shape[:2] != hidden_states.shape[:2]:
+                raise ValueError("Engram built from a Transformers config expects precomputed local hash IDs [B,S,H]")
+            return input_ids
         return aligned_hash_ids(self, hidden_states, input_ids, segment_starts, token_mask,
                                 cp_group=cp_group, cp_rank=cp_rank, cp_size=cp_size,
                                 tp_rank=tp_rank, tp_size=tp_size)

@@ -12,6 +12,9 @@ model:
   num_routed_experts: 64
   loss_chunks: 8
   validate_placement: false
+  optimized_modules:
+    shared_expert_preserve_source_layout: true
+    shared_expert_swiglu_activation_dtype: float32
 model_init_dtype: float32
 
 training:

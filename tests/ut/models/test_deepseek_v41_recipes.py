@@ -42,12 +42,12 @@ RECIPES = (
 )
 
 
-def _family(rule: dict, config: SimpleNamespace, context: dict) -> torch.nn.Module:
+def _family(rule: dict, config: SimpleNamespace, context: dict, **constructor_args: object) -> torch.nn.Module:
     """Construct the exact public replacement requested by a recipe."""
     arguments = dict(rule["replace"]["implementation"])
     module, _, name = arguments.pop("_target_").rpartition(".")
     factory = getattr(importlib.import_module(module), name)
-    return factory(config=config, context=context, **arguments)
+    return factory(config=config, context=context, **arguments, **constructor_args)
 
 
 class TestDeepseekV41Recipes(unittest.TestCase):
@@ -71,11 +71,14 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 experts_rule = next(rule for rule in selected if str(rule["match"]).endswith(".mlp.experts"))
                 for rule in selected:
                     self.assertEqual(set(rule), {"match", "replace"})
+                storage_backend = recipe.get("model", {}).get("engram_storage_backend", "device")
                 with torch.device("meta"):
                     layer = torch.nn.Module()
-                    layer.engram = _family(engram_rule, small_config(max(16, context["ep_size"])), context)
+                    engram_config = small_config(max(16, context["ep_size"]), storage_backend=storage_backend)
+                    layer.engram = _family(engram_rule, engram_config, context, layer_idx=0)
                     settings = SimpleNamespace(num_stream=4, hidden_size=4, sinkhorn_iters=20,
-                                               hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0)
+                                               hc_eps=1e-6, norm_eps=1e-6, use_gamma=False, init_scale=1.0,
+                                               optimized_modules=recipe.get("model", {}).get("optimized_modules"))
                     layer.attn_hc = _family(mhc_rule, settings, context)
                     layer.ffn_hc = _family(mhc_rule, settings, context)
                     layer.mlp = torch.nn.Module()
@@ -104,16 +107,18 @@ class TestDeepseekV41Recipes(unittest.TestCase):
         """
         for relative in RECIPES[:3]:
             with self.subTest(recipe=relative):
-                rules = self._load_recipe(relative)["plan_overrides"]
+                recipe = self._load_recipe(relative)
+                rules = recipe["plan_overrides"]
                 mhc = [rule for rule in rules if "_hc" in str(rule["match"])]
                 replacement = next(rule for rule in mhc if "replace" in rule)
                 implementation = replacement["replace"]["implementation"]
                 self.assertEqual(
                     implementation,
-                    {"_target_": "hyper_parallel.components.modules.PipelinedMhc",
-                     "shifted": True, "megakernel": True},
+                    {"_target_": "hyper_parallel.components.modules.PipelinedMhc"},
                     f"{relative}: expected the public fused shifted mHC member, got {implementation}",
                 )
+                self.assertTrue(recipe["model"]["optimized_modules"]["mhc_shifted"])
+                self.assertTrue(recipe["model"]["optimized_modules"]["pipelined_mhc_megakernel"])
                 self.assertEqual(len(mhc), 1, f"{relative}: expected one family-owned mHC rule, got {len(mhc)}")
                 self.assertEqual(set(replacement), {"match", "replace"},
                                  f"{relative}: expected only match/replace, got {set(replacement)}")
@@ -127,8 +132,11 @@ class TestDeepseekV41Recipes(unittest.TestCase):
                 rules = [rule for rule in recipe["plan_overrides"] if "engram" in str(rule["match"])]
                 self.assertEqual(len(rules), 1)
                 self.assertEqual(set(rules[0]), {"match", "replace"})
+                storage_backend = recipe["model"]["engram_storage_backend"]
                 with torch.device("meta"):
-                    member = _family(rules[0], small_config(max(16, settings["ep_size"])), settings)
+                    engram_config = small_config(max(16, settings["ep_size"]), storage_backend=storage_backend)
+                    member = _family(rules[0], engram_config, settings, layer_idx=0)
+                self.assertEqual(get_family_build_info(member).resolved.variant, "host")
                 context = FamilyShardingContext(
                     ("tp", "cp", "ep"), {axis: settings[f"{axis}_size"] for axis in ("tp", "cp", "ep")},
                     {}, settings["sequence_parallel"],
@@ -147,6 +155,10 @@ class TestDeepseekV41Recipes(unittest.TestCase):
         if source.is_file():
             published = yaml.safe_load(source.read_text(encoding="utf-8"))
             expected = {key: published[key] for key in ("accelerator", "plan_overrides")}
+            model = {name: value for name, value in published.get("model", {}).items()
+                     if name in {"engram_storage_backend", "optimized_modules"}}
+            if model:
+                expected["model"] = model
             self.assertEqual(recipe, expected, f"Recipe fixture differs from source: {relative}")
         return recipe
 

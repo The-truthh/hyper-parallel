@@ -16,18 +16,23 @@
 """MLP and shared-expert production construction parity."""
 import unittest
 from collections.abc import Callable
+from inspect import signature
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch import nn
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+from transformers.models.qwen3.modeling_qwen3 import Qwen3MLP
 from examples.torch.module_family.config import SwiGLUMLPConfig, SharedExpertConfig
 from hyper_parallel.components.checkpoint import ConcatenateWithSections
 
 from hyper_parallel.components.modules import (
-    MLP, SharedExpert, get_family_build_info,
+    MLP, SharedExpert, SharedExpertModule, get_family_build_info,
 )
 from hyper_parallel.components.modules.mlp.mlp_family import mlp_sharding, validate_mlp_layout
+from hyper_parallel.components.modules.mlp.swiglu_mlp import SwiGLUMLPModule
 from hyper_parallel.components.modules.module_family import FamilyShardingContext
 from hyper_parallel.core.dtensor.placement_types import Partial, Replicate, Shard
 from hyper_parallel.distributed._builder.planner import ShardingPlanner
@@ -163,13 +168,58 @@ class TestMLPFamily(unittest.TestCase):
                 with self.subTest(factory=factory.__name__, bias=bias):
                     check_parity(factory, source, bias=bias)
 
+    def test_qwen3_constructor_and_replacement(self) -> None:
+        """Use the Qwen3 constructor contract and reuse the original projections through model preparation."""
+        expected = signature(Qwen3MLP).parameters
+        actual = {name: parameter.replace(annotation=parameter.empty)
+                  for name, parameter in signature(SwiGLUMLPModule).parameters.items()}
+        self.assertEqual(actual, expected, f"Unexpected SwiGLU constructor parameters: {actual}, expected {expected}")
+
+        config = Qwen3Config.from_dict({"hidden_size": 8, "intermediate_size": 12})
+        source = Qwen3MLP(config).eval()
+        direct = SwiGLUMLPModule(config)
+        direct.load_state_dict(source.state_dict())
+        with patch.object(SwiGLUMLPModule, "__init__", autospec=True, side_effect=SwiGLUMLPModule.__init__) as init:
+            model, _ = prepare_model_components(
+                nn.Sequential(source), {"module_replacements": (ModuleReplacementSpec(("0",), MLP),)},
+            )
+        init.assert_called_once()
+        member = model[0]
+        self.assertIsInstance(member, SwiGLUMLPModule, f"Unexpected replacement class: {type(member)}")
+        self.assertFalse(member.training, f"Replacement training mode: {member.training}")
+        for name in member.projection_names:
+            self.assertIs(getattr(member, name), getattr(source, name), f"SwiGLU replaced the existing {name}")
+        hidden = torch.randn(2, 8)
+        torch.testing.assert_close(direct(hidden), source(hidden))
+        torch.testing.assert_close(member(hidden), source(hidden))
+
+    def test_swiglu_reads_model_activation_dtype(self) -> None:
+        """Use the model's activation dtype on direct construction and from the parent during replacement."""
+        options = {"swiglu_activation_dtype": "float32"}
+        config = Qwen3Config.from_dict({"hidden_size": 8, "intermediate_size": 12, "optimized_modules": options})
+        for factory in (MLP, SharedExpert):
+            with self.subTest(factory=factory.__name__):
+                direct = factory(config=config)
+                actual = direct.activation_dtype
+                self.assertEqual(actual, "float32", f"Expected direct dtype float32, got {actual}")
+                model = nn.Sequential(SourceMLP())
+                model.config = config
+                rules = {"module_replacements": (ModuleReplacementSpec(("0",), factory),)}
+                model, _ = prepare_model_components(model, rules)
+                actual = model[0].activation_dtype
+                self.assertEqual(actual, "float32", f"Expected replacement dtype float32, got {actual}")
+
     def test_fused_shared_identity_and_bias(self) -> None:
         """Feature: MLP and shared expert module family.
         Description: Already fused shared sources retain projections and output-bias tuples.
         Expectation: Replacement keeps projection identity and preserves tensor or output/bias return values.
         """
         source = SharedExpert(config=SharedExpertConfig(16, 32, True, True))
-        candidate = SharedExpert(module=source)
+        with patch.object(
+            SharedExpertModule, "__init__", autospec=True, side_effect=SharedExpertModule.__init__,
+        ) as initialize:
+            candidate = SharedExpert(module=source)
+        initialize.assert_called_once()
         self.assertIs(candidate.linear_fc1, source.linear_fc1)
         self.assertIs(candidate.linear_fc2, source.linear_fc2)
         x = torch.randn(2, 16)

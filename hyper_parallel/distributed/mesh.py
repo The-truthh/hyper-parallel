@@ -431,6 +431,7 @@ class DistributedSetup:
     fp32_main_params: bool = False
     pipeline_config: Any = None
     pipeline_chunk_index: int = 0
+    ep_config: Any = None
 
     @classmethod
     def from_config(
@@ -452,6 +453,7 @@ class DistributedSetup:
             low_precision_config=getattr(
                 getattr(config, "training", None), "low_precision", None
             ),
+            ep_config=getattr(getattr(config, "accelerator", None), "ep_config", None),
             fp32_main_params=config.optimizer.fp32_main_params,
             pipeline_config=getattr(config, "pipeline", None),
         )

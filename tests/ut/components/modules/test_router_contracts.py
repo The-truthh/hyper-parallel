@@ -164,8 +164,10 @@ class TestRouterContracts(unittest.TestCase):
             torch.testing.assert_close(output, target)
         model.register_buffer("extra_state", torch.ones(1))
         for megakernel in (False, True):
+            implementation = "mega" if megakernel else "local"
+            context = {"module_configs": ({"optimized_modules": {"gate_implementation": implementation}},)}
             with self.subTest(megakernel=megakernel), self.assertRaises(TypeError):
-                Gate(module=model, megakernel=megakernel)
+                Gate(module=model, context=context)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_v41_public_gate_preserves_training_and_recomputation(self) -> None:
@@ -174,6 +176,7 @@ class TestRouterContracts(unittest.TestCase):
         Expectation: Parameters, auxiliary gradients, modality counts and bias updates are preserved.
         """
         for vision, megakernel in product((False, True), repeat=2):
+            implementation = "mega" if megakernel else "local"
             for recompute in (False, True):
                 with self.subTest(vision=vision, recompute=recompute, megakernel=megakernel):
                     torch.manual_seed(142)
@@ -190,11 +193,8 @@ class TestRouterContracts(unittest.TestCase):
                     source = deepcopy(reference)
                     rng = torch.random.get_rng_state()
                     model, _ = prepare_model_components(nn.Sequential(source), {
-                        "module_replacement_requests": (
-                            ModuleReplacementRequest(("0",), Gate, kwargs={
-                                "megakernel": megakernel,
-                            }),
-                        ),
+                        "module_configs": ({"optimized_modules": {"gate_implementation": implementation}},),
+                        "module_replacement_requests": (ModuleReplacementRequest(("0",), Gate),),
                     })
                     member = model[0]
                     torch.testing.assert_close(torch.random.get_rng_state(), rng, atol=0, rtol=0)
@@ -248,18 +248,20 @@ class TestRouterContracts(unittest.TestCase):
         """
         source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
                               scoring_func="sigmoid", routed_scaling_factor=1.0)
+        options = {"gate_implementation": "mega"}
+        context = {"module_configs": ({"optimized_modules": options},)}
         before = torch.random.get_rng_state()
-        member = Gate(module=source, implementation="mega")
+        member = Gate(module=source, context=context)
         torch.testing.assert_close(torch.random.get_rng_state(), before)
         self.assertIsInstance(member, MegaGateModule)
         self.assertFalse(getattr(MegaGateModule, "_hp_module_replacement", False))
         self.assertTrue(get_module_family(Gate).variants["mega"].endswith(".MegaGateModule"))
         for name, value in source.named_parameters():
             self.assertIs(value, member.get_parameter(name))
-        adopted = Gate(module=member, implementation="mega")
+        adopted = Gate(module=member, context=context)
         self.assertIs(adopted.weight, source.weight)
         with torch.device("meta"):
-            meta = Gate(config=MegaGateConfig(4, 6, 2), implementation="mega")
+            meta = Gate(config=SimpleNamespace(**vars(MegaGateConfig(4, 6, 2)), optimized_modules=options))
         self.assertTrue(meta.weight.is_meta)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
@@ -290,13 +292,15 @@ class TestRouterContracts(unittest.TestCase):
                           nn.Parameter(torch.zeros(6, dtype=torch.float16)),
                           nn.Parameter(torch.empty(6, device="meta")))
         for megakernel, bias in product((False, True), invalid_biases):
+            implementation = "mega" if megakernel else "local"
+            context = {"module_configs": ({"optimized_modules": {"gate_implementation": implementation}},)}
             with self.subTest(megakernel=megakernel, shape=bias.shape, dtype=bias.dtype, device=bias.device):
                 source = CoreMegaGate(hidden_size=4, num_experts=6, top_k=2, vision_enabled=True,
                                       scoring_func="sigmoid", routed_scaling_factor=1.0)
                 del source.bias_vl
                 source.bias_vl = bias
                 with self.assertRaisesRegex(ValueError, "source bias_vl must be an FP32 Parameter"):
-                    Gate(module=source, megakernel=megakernel)
+                    Gate(module=source, context=context)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="onecard", essential_mark="essential")
     def test_local_gate_rejects_invalid_image_masks(self) -> None:

@@ -23,6 +23,9 @@ model:
   engram_storage_backend: device
   num_hidden_layers: 4
   load_base_model: false
+  optimized_modules:
+    shared_expert_preserve_source_layout: true
+    shared_expert_swiglu_activation_dtype: float32
 model_init_dtype: bfloat16
 training:
   epochs: 1

@@ -14,6 +14,9 @@ model:
   indexer_loss_coeff: 0.001
   torch_dtype: bfloat16
   validate_placement: false
+  optimized_modules:
+    shared_expert_preserve_source_layout: true
+    shared_expert_swiglu_activation_dtype: float32
 model_init_dtype: float32
 training:
   epochs: 1

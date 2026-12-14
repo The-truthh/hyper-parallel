@@ -16,10 +16,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Any
 
-from torch import Tensor, nn
+from torch import Tensor
 
 from hyper_parallel.trainer.runtime.monitor.interface import report_statistics
 from hyper_parallel.components.modules.moe.grouped_experts.grouped_experts import (
@@ -43,12 +42,18 @@ class _MegaExpertsRuntime:
             raise ValueError(
                 "MegaKernel supports SwiGLU with optional swiglu_limit, not arbitrary activation callables"
             )
+        self.config = config
+        self.tuning = {}
+        self.configure_transport(dispatch_mode, initial_capacity_factor, capacity_growth_factor)
+        self.executor = None
+
+    def configure_transport(self, dispatch_mode: str, initial_capacity_factor: float | None,
+                            capacity_growth_factor: float | None) -> None:
+        """Record the selected policy before the runtime binds a process group."""
         if dispatch_mode not in ("push", "pull"):
             raise ValueError("Mega dispatch_mode must be push or pull")
-        self.config = config
-        self.tuning = {"dispatch_mode": dispatch_mode, "initial_capacity_factor": initial_capacity_factor,
-                       "capacity_growth_factor": capacity_growth_factor}
-        self.executor = None
+        self.tuning.update(dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
+                           capacity_growth_factor=capacity_growth_factor)
 
     def configure(self, group: Any) -> None:
         """Borrow the existing ordered EP group and the upstream numerical implementation.
@@ -117,26 +122,10 @@ class EPMegaGroupedExperts(GroupedExpertsModule):
 
     shared_expert_overlap_supported = False
 
-    def __init__(self, *, config: GroupedExpertsConfig | None = None, module: nn.Module | None = None,
-                 module_fqn: str = "", context: Mapping[str, Any] | None = None,
-                 dispatch_mode: str = "push", initial_capacity_factor: float | None = None,
-                 capacity_growth_factor: float | None = None) -> None:
-        """Adopt canonical state and record a parameterless native runtime holder.
-
-        Args:
-            config: Global expert dimensions and routing/activation semantics.
-            module: Unsharded packed source, exclusive with config.
-            module_fqn: Expert checkpoint scope.
-            context: Model configuration and parallel topology facts.
-            dispatch_mode: Existing Mega push or pull transport policy.
-            initial_capacity_factor: Optional push receive-capacity factor.
-            capacity_growth_factor: Optional push growth factor.
-        """
-        super().__init__(config=config, module=module, module_fqn=module_fqn, context=context)
-        self._runtime = _MegaExpertsRuntime(
-            self.config, dispatch_mode=dispatch_mode, initial_capacity_factor=initial_capacity_factor,
-            capacity_growth_factor=capacity_growth_factor,
-        )
+    def __init__(self, config: GroupedExpertsConfig) -> None:
+        """Construct the experts and their unbound native runtime holder."""
+        super().__init__(config)
+        self._runtime = _MegaExpertsRuntime(self.config)
         self._ep_group: Any = None
         self._parallel_bound = False
 

@@ -105,14 +105,15 @@ class TestRouterTraining(unittest.TestCase):
         """
         config = GateConfig(4, 4, 1, scoring_func="softmax", normalize_topk=False)
         for megakernel in (False, True):
+            optimized_modules = {"gate_implementation": "mega" if megakernel else "local"}
             for fixed in (False, True):
                 with self.subTest(megakernel=megakernel, fixed=fixed):
                     settings = {"moe_router_force_load_balancing": fixed, "moe_aux_loss_coeff": .07,
-                                "moe_router_bias_update_rate": .01}
-                    member = Gate(config=config, megakernel=megakernel,
-                                  context={"module_configs": (SimpleNamespace(**settings),)})
-                    reference = Gate(config=config, megakernel=megakernel,
-                                     context={"module_configs": (SimpleNamespace(moe_router_bias_update_rate=.01),)})
+                                "moe_router_bias_update_rate": .01, "optimized_modules": optimized_modules}
+                    member = Gate(config=config, context={"module_configs": (SimpleNamespace(**settings),)})
+                    reference_config = SimpleNamespace(moe_router_bias_update_rate=.01,
+                                                       optimized_modules=optimized_modules)
+                    reference = Gate(config=config, context={"module_configs": (reference_config,)})
                     with torch.no_grad():
                         member.weight.copy_(torch.eye(4) * 3)
                         member.bias.copy_(torch.tensor([0., 20., 0., 0.]))
@@ -402,7 +403,8 @@ class TestRouterTraining(unittest.TestCase):
         context = {"module_configs": (SimpleNamespace(moe_router_force_load_balancing=True,
                     moe_aux_loss_coeff=.01, moe_router_bias_update_rate=.001),)}
         left = Gate(config=config, context=context)
-        right = Gate(config=config, context=context, implementation="mega")
+        mega_config = SimpleNamespace(**vars(config), optimized_modules={"gate_implementation": "mega"})
+        right = Gate(config=mega_config, context=context)
         right.load_state_dict(left.state_dict())
         hidden = torch.randn(2, 3, 4, requires_grad=True)
         other = hidden.detach().clone().requires_grad_()
@@ -425,7 +427,8 @@ class TestRouterTraining(unittest.TestCase):
         context = {"module_configs": (SimpleNamespace(moe_aux_loss_coeff=.01),)}
         reference = Gate(config=config, context=context)
         context = {"module_configs": (SimpleNamespace(moe_aux_loss_coeff=.01, moe_router_bias_update_rate=.001),)}
-        member = Gate(config=config, context=context, implementation="mega")
+        mega_config = SimpleNamespace(**vars(config), optimized_modules={"gate_implementation": "mega"})
+        member = Gate(config=mega_config, context=context)
         with torch.no_grad():
             member.weight.copy_(reference.weight)
             member.bias.copy_(torch.tensor([.1, -.3, .2, -.1]))

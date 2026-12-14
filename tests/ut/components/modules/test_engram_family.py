@@ -14,7 +14,9 @@
 # ============================================================================
 """Device Engram family and deterministic hash-state regression."""
 import unittest
+from inspect import signature
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
@@ -22,10 +24,14 @@ from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 from examples.torch.module_family.config import EngramConfig
 from hyper_parallel.components.modules.engram.engram_family import Engram
 from hyper_parallel.components.modules.engram import EngramModule, NgramHashMapping
+from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
+from hyper_parallel.distributed.mesh import DistributedSetup
 from hyper_parallel.models.materialization import MaterializationContext, rebuild_materialized_state
-from hyper_parallel.models.module_build import prepare_model_components
+from hyper_parallel.models.module_build import build_module_context, prepare_model_components
 from hyper_parallel.models.replacement import ModuleReplacementSpec
 from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41Engram
+from hyper_parallel.trainer.config.parallelism import normalize_distributed_setup_overrides
+from hyper_parallel.trainer.config.resolver import resolve_config
 
 
 def assets():
@@ -57,8 +63,8 @@ def independent_fusion(member, hidden, ids, starts=None, mask=None):
 
 def check_device(device="cpu", dtype=torch.float32):
     """Compare actual replacement math, gradients, update and reconstruction."""
-    source = EngramModule(config=config()).to(device=device, dtype=dtype)
-    reference = EngramModule(config=config()).to(device=device, dtype=dtype)
+    source = EngramModule(config(), 0).to(device=device, dtype=dtype)
+    reference = EngramModule(config(), 0).to(device=device, dtype=dtype)
     reference.load_state_dict(source.state_dict())
     container = torch.nn.Module()
     container.engram = source
@@ -85,7 +91,7 @@ def check_device(device="cpu", dtype=torch.float32):
         torch.optim.SGD(model.parameters(), lr=0.001, foreach=False).step()
     torch.testing.assert_close(member(hidden.detach(), ids, starts, mask),
                                independent_fusion(reference, other.detach(), ids, starts, mask), **tolerance)
-    restored = Engram(config=config()).to(device=device, dtype=dtype)
+    restored = Engram(config(), 0).to(device=device, dtype=dtype)
     restored.load_state_dict(member.state_dict())
     torch.testing.assert_close(restored(hidden.detach(), ids, starts, mask),
                                member(hidden.detach(), ids, starts, mask), **tolerance)
@@ -101,19 +107,78 @@ class TestEngramFamily(unittest.TestCase):
 
     def test_model_owned_config(self):
         """Model configs need attributes, without inheriting an example config."""
-        settings = {"assets": assets(), "layer_id": 0, "hidden_size": 8, "hc_mult": 2, "embedding_dim": 4,
+        settings = {"assets": assets(), "hidden_size": 8, "hc_mult": 2, "embedding_dim": 4,
                     "padded_num_embeddings": None, "eps": 1e-6, "clamp_value": 1e-6}
-        member = Engram(config=SimpleNamespace(**settings))
+        member = Engram(SimpleNamespace(**settings), 0)
         self.assertEqual(member.padded_num_embeddings, member.logical_num_embeddings)
         replacement = Engram(module=member)
         self.assertIs(replacement.embed, member.embed)
         for change in ({"hidden_size": 0}, {"eps": float("nan")}, {"padded_num_embeddings": 1}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                Engram(config=SimpleNamespace(**{**settings, **change}))
+                Engram(SimpleNamespace(**{**settings, **change}), 0)
 
     def test_math_and_replacement(self):
         """Preserve the supported source contract and actual gradients."""
         check_device()
+
+    def test_trainer_replacement_reads_model_storage_backend(self) -> None:
+        """A target-only Engram rule selects Host from the model config and retains the source table."""
+        parameters = tuple(signature(Engram).parameters)
+        self.assertEqual(parameters, ("config", "layer_idx", "module", "module_fqn", "context", "mesh"),
+                         f"Unexpected Engram factory parameters: {parameters}")
+        trainer_config = resolve_config({
+            "model": {"_target_": "torch.nn.Identity"},
+            "optimizer": {"_target_": "torch.optim.SGD", "lr": 0.01},
+            "plan_overrides": [{"match": "engram", "replace": {
+                "kind": "module", "implementation": {"_target_": "hyper_parallel.components.modules.Engram"},
+            }}],
+        })
+        setup = DistributedSetup()
+        normalize_distributed_setup_overrides(setup, trainer_config)
+        model = torch.nn.Module()
+        model.config = SimpleNamespace(
+            hidden_size=8, hc_mult=2, rms_norm_eps=1e-6, engram_storage_backend="host",
+            engram_max_pending_entries=37, engram_max_sparse_rows_per_step=13,
+        )
+        data = {**assets(), "head_dim": 4, "num_embeddings": [36], "padded_num_embeddings": [40]}
+        with torch.device("meta"):
+            source = DeepseekV41Engram(model.config, 0, data).float().eval()
+        model.engram = source
+
+        with patch.object(HostEngramModule, "__init__", autospec=True, side_effect=HostEngramModule.__init__) as init:
+            prepared, _ = prepare_model_components(model, build_module_context(setup))
+
+        member = prepared.engram
+        init.assert_called_once()
+        self.assertIsInstance(member, HostEngramModule, f"Expected HostEngramModule, got {type(member)}")
+        self.assertEqual(member.embed.max_pending_entries, model.config.engram_max_pending_entries)
+        self.assertEqual(member.embed.max_sparse_rows_per_step, model.config.engram_max_sparse_rows_per_step)
+        self.assertIs(member.embed.weight, source.embed.weight,
+                      f"Expected source weight {id(source.embed.weight)}, got {id(member.embed.weight)}")
+        self.assertIs(member.hash_mapping, source.hash_mapping, "Expected the Engram hash mapping to be reused")
+        self.assertFalse(member.training, f"Expected eval mode, got training={member.training}")
+
+    def test_transformers_ple_constructor(self) -> None:
+        """Build both members with the config fields and signature of the Transformers PLE layer."""
+        text_config = SimpleNamespace(
+            hidden_size=4, hc_mult=2, rms_norm_eps=1e-6, ple_layer_ids=[1, 3],
+            ngram_vocab_size_base=5, ngram_size=2, heads_per_ngram=2, ngram_head_dim=3,
+            ngram_num_embeddings=[12, 24],
+        )
+        for member_type in (EngramModule, HostEngramModule):
+            with self.subTest(member_type=member_type.__name__):
+                parameters = tuple(signature(member_type).parameters)
+                self.assertEqual(parameters, ("config", "layer_idx"),
+                                 f"Unexpected {member_type.__name__} parameters: {parameters}")
+                member = member_type(text_config, 2)
+                self.assertEqual(tuple(member.embed.weight.shape), (24, 3),
+                                 f"Unexpected embedding shape: {member.embed.weight.shape}")
+                self.assertEqual(tuple(member.wkv.weight.shape), (12, 6),
+                                 f"Unexpected projection shape: {member.wkv.weight.shape}")
+                if member_type is EngramModule:
+                    hidden = torch.randn(1, 2, 2, 4)
+                    hash_ids = torch.tensor([[[0, 11], [1, 12]]])
+                    torch.testing.assert_close(member(hidden, hash_ids), member._fuse(hidden, member.embed(hash_ids)))
 
     def test_hash_oracle_and_segments(self):
         """Hash IDs follow rolling XOR with independent modular offsets."""
@@ -136,7 +201,7 @@ class TestEngramFamily(unittest.TestCase):
     def test_meta_assets_and_restore(self):
         """Non-persistent hash buffers rebuild from assets after to_empty."""
         with torch.device("meta"):
-            member = Engram(config=config())
+            member = Engram(config(), 0)
         member.to_empty(device="cpu")
         member.reset_parameters()
         rebuild_materialized_state(member, MaterializationContext("random_init", torch.device("cpu")))
@@ -152,7 +217,7 @@ class TestEngramFamily(unittest.TestCase):
         cfg = EngramConfig(original_assets, 0, 8, 2, 4)
         original_assets["token_map"][1] = 9
         self.assertEqual(cfg.assets["token_map"][1], 1)
-        member = Engram(config=cfg)
+        member = Engram(cfg, 0)
         member.embed.requires_grad_(False)
         ids = torch.tensor([[1,2,3]])
         x = torch.randn(1,3,2,8,requires_grad=True)
@@ -178,7 +243,9 @@ class TestEngramFamily(unittest.TestCase):
         model = torch.nn.Module()
         model.engram = source
         context = {"module_replacements": (ModuleReplacementSpec(("engram",), Engram),)}
-        model, _ = prepare_model_components(model, context)
+        with patch.object(EngramModule, "__init__", autospec=True, side_effect=EngramModule.__init__) as init:
+            model, _ = prepare_model_components(model, context)
+        init.assert_called_once()
         for name, parameter in source.named_parameters():
             self.assertIs(dict(model.engram.named_parameters())[name], parameter)
         self.assertFalse(model.engram.training)

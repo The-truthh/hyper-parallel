@@ -12,12 +12,26 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ============================================================================
-"""Pure-Python configuration helpers for the DeepSeek-V4.1 validation crop."""
+"""Pure-Python configuration helpers for DeepSeek V4.1."""
 
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Any, Iterable
+
+
+def configure_shared_expert(config: Any) -> None:
+    """Apply DeepSeek V4.1's shared-expert defaults before layer construction."""
+    options = dict(getattr(config, "optimized_modules", None) or {})
+    if options.get("shared_expert_preserve_source_layout") is False:
+        raise ValueError("DeepSeek V4.1 checkpoint mapping requires separate shared-expert projections")
+    defaults = {
+        "shared_expert_preserve_source_layout": True,
+        "shared_expert_swiglu_activation_dtype": "float32",
+        "shared_expert_swiglu_limit": config.swiglu_limit,
+    }
+    options.update({name: value for name, value in defaults.items() if options.get(name) is None})
+    config.optimized_modules = options
 
 
 def _is_prime(value: int) -> bool:
@@ -88,4 +102,4 @@ def build_scaled_engram_buckets(
     return all_primes, table_sizes
 
 
-__all__ = ["build_scaled_engram_buckets"]
+__all__ = ["build_scaled_engram_buckets", "configure_shared_expert"]

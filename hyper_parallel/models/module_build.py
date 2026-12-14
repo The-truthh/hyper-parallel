@@ -103,6 +103,7 @@ def build_module_context(
     if policy is None:
         policy = getattr(distributed_setup, "low_precision_config", None)
     result["low_precision"] = policy if getattr(policy, "enabled", False) else None
+    result["ep_config"] = getattr(distributed_setup, "ep_config", None)
     result["legacy_low_precision_targets"] = bool(getattr(distributed_setup,
                                                           "_hp_legacy_low_precision_targets", False))
     result["sequence_parallel"] = bool(getattr(mesh, "sequence_parallel", False))
@@ -187,7 +188,8 @@ def _prepare_family_member(
     previous = info.resolved
     axis = member.family.parallel_axis
     same_topology = axis is None or member.axis_sizes[axis] == previous.axis_sizes[axis]
-    unchanged = (member.constructor is previous.constructor
+    same_options = member.family.option_mapper is None or member.arguments == previous.arguments
+    unchanged = (member.constructor is previous.constructor and same_options
                  and member.selectors == previous.selectors and same_topology)
     if not unchanged or member.axis_sizes != previous.axis_sizes:
         _validate_family_lifetime(source)

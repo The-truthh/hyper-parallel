@@ -277,7 +277,8 @@ MegaMoE 没有非 EP 成员；融合入口与 runtime holder 均放在 [EP Mega 
 - `swiglu_limit` 传给 `SwiGLUParameters.clamp_limit`。`None` 使用普通 SwiGLU，正值表示 FP32 pre-SiLU clamp：
   gate 仅截断上界、up 截断到正负 limit。有限 `<=0` 会提醒并关闭 clamp，EP>1 仍使用 Mega 后端。
   Mega 不接收任意 Python activation callable。
-- `dispatch_mode`、`initial_capacity_factor`、`capacity_growth_factor` 继续转发给
+- `accelerator.ep_config` 下的 `grouped_experts_mega_dispatch_mode`、
+  `grouped_experts_mega_initial_capacity_factor`、`grouped_experts_mega_capacity_growth_factor` 转发给
   `MegaMoeTuningOptions`；默认 push 和后端默认容量策略。EP=1 回退时忽略这些选项；
   未开启 Mega 的普通 local/EP 请求只接受默认值。
 
@@ -350,19 +351,22 @@ close_module_runtimes(experts)
 标准 SwiGLU 来源：
 
 ```yaml
+accelerator:
+  ep_config:
+    grouped_experts_megakernel: true
+    grouped_experts_mega_dispatch_mode: push
+
 plan_overrides:
   - match: "model.layers.*.mlp.experts"
     replace:
       kind: module
       implementation:
         _target_: hyper_parallel.components.modules.GroupedExperts
-        megakernel: true
-        dispatch_mode: push
 ```
 
 DeepSeek-V4.1 也直接使用上面的公共 target，无需模型专用 Mega replacement。
 公共入口读取 packed 来源的 `limit/swiglu_limit`、top-k 和全局层数，保留原参数；
-`megakernel: true` 选择 EP Mega，false 选择普通 local/EP。EP=1 且开启 Mega 时仍 warning 并回退。
+`grouped_experts_megakernel: true` 选择 EP Mega，false 选择普通 local/EP。EP=1 且开启 Mega 时仍 warning 并回退。
 正 limit 保留 FP32 pre-SiLU clamp；有限的非正来源值表示关闭 clamp，未配置时使用默认融合 SwiGLU。
 
 新专家族保留父 MoE 的原生 forward，由专家成员执行自身的通信和计算；

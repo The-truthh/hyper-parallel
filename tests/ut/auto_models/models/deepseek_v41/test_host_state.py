@@ -20,7 +20,7 @@ from unittest.mock import patch
 
 import torch
 
-from hyper_parallel.components.modules.engram.host_engram import HostEngramModule
+from hyper_parallel.components.modules.engram import Engram
 from hyper_parallel.components.modules.engram.host_state import HostEngramState
 from hyper_parallel.models.deepseek_v41.adapter.engram.host_state import (
     DeepseekV41HostState,
@@ -31,9 +31,9 @@ from hyper_parallel.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41
 from hyper_parallel.models.external_state import ExternalBuildContext
 
 
-def _model() -> torch.nn.Module:
+def _model(backend: str = "device") -> torch.nn.Module:
     """Construct the actual legacy Engram architecture with tiny hash assets."""
-    config = SimpleNamespace(engram_storage_backend="device", hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
+    config = SimpleNamespace(engram_storage_backend=backend, hidden_size=4, hc_mult=2, rms_norm_eps=1e-6)
     assets = {
         "layer_ids": [0], "max_ngram_size": 2, "num_heads": 2,
         "token_map": list(range(6)), "pad_token_id": 0,
@@ -58,15 +58,14 @@ class TestHostState(unittest.TestCase):
         """An unreplaced native device table cannot escape Host mode validation."""
         model = _model()
         model.config.engram_storage_backend = "host"
-        model.host = HostEngramModule(module=model.engram)
+        model.host = Engram(module=_model("host").engram)
         with self.assertRaisesRegex(ValueError, "still contains a device replacement"):
             MODEL_SPEC.external_state(model, self.context)
 
     def test_host_module_uses_shared_state_and_preserves_alias(self) -> None:
         """A fully replaced model builds the same state class used by recovery code."""
-        model = _model()
-        model.config.engram_storage_backend = "host"
-        model.engram = HostEngramModule(module=model.engram)
+        model = _model("host")
+        model.engram = Engram(module=model.engram)
         state = MODEL_SPEC.external_state(model, self.context)
         self.assertIs(DeepseekV41HostState, HostEngramState)
         self.assertIsInstance(state, DeepseekV41HostState)

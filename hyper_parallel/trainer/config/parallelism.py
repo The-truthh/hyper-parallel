@@ -52,6 +52,19 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass
+class ExpertParallelConfig:
+    """Job-wide transport settings for ordinary grouped experts."""
+
+    grouped_experts_megakernel: bool = False
+    grouped_experts_moonep: bool = False
+    grouped_experts_overlap_shared_expert: bool = True
+    grouped_experts_mega_dispatch_mode: str = "push"
+    grouped_experts_mega_initial_capacity_factor: Optional[float] = None
+    grouped_experts_mega_capacity_growth_factor: Optional[float] = None
+    grouped_experts_moon_replica_capacity: Optional[int] = None
+
+
+@dataclass
 class AcceleratorConfig:
     """Parallel topology and target-selected strategy configurations."""
 
@@ -62,6 +75,7 @@ class AcceleratorConfig:
     sequence_parallel: bool = False
     loss_parallel: bool = False
     encoder_parallel: EncoderParallelConfig = field(default_factory=EncoderParallelConfig)
+    ep_config: ExpertParallelConfig = field(default_factory=ExpertParallelConfig)
 
 
 _LAYER_RANGE_PATTERN = re.compile(r"^(\d+)-(\d+)$")
@@ -1224,6 +1238,7 @@ def normalize_distributed_setup_overrides(
     """
     entries = list(getattr(config, "plan_overrides", None) or [])
     mesh_context = getattr(distributed_setup, "mesh_context", None)
+    distributed_setup.ep_config = getattr(getattr(config, "accelerator", None), "ep_config", None)
     low_precision_enabled = bool(
         getattr(
             getattr(distributed_setup, "low_precision_config", None),
